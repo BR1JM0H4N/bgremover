@@ -2,11 +2,11 @@ package com.example.bgremover
 
 import android.app.Activity
 import android.content.Intent
-import android.graphics.Bitmap
+import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Bundle
@@ -85,47 +85,62 @@ class MainActivity : Activity() {
     private fun ui(s: String) = runOnUiThread { status.text = s }
 
     private fun process(uri: Uri) {
-        val mmr = MediaMetadataRetriever()
-        mmr.setDataSource(this, uri)
+        val t0 = System.currentTimeMillis()
 
-        fun meta(k: Int) = mmr.extractMetadata(k)
-        val durMs = meta(MediaMetadataRetriever.METADATA_KEY_DURATION)!!.toLong()
-        val frameCount = meta(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toIntOrNull()
-        val fps = if (frameCount != null && durMs > 0) frameCount * 1000.0 / durMs else 30.0
-        val total = (durMs / 1000.0 * fps).toInt()
+        // ---------- input: sequential hardware decode ----------
+        val ex = MediaExtractor()
+        ex.setDataSource(this, uri, null)
+        var vt = -1
+        for (i in 0 until ex.trackCount) {
+            val m = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+            if (m.startsWith("video/")) { vt = i; break }
+        }
+        if (vt < 0) throw IllegalStateException("No video track")
+        ex.selectTrack(vt)
+        val inFmt = ex.getTrackFormat(vt)
+        val mime = inFmt.getString(MediaFormat.KEY_MIME)!!
+        val dw = inFmt.getInteger(MediaFormat.KEY_WIDTH)
+        val dh = inFmt.getInteger(MediaFormat.KEY_HEIGHT)
+        val rot = if (inFmt.containsKey(MediaFormat.KEY_ROTATION)) inFmt.getInteger(MediaFormat.KEY_ROTATION) else 0
+        val fps = runCatching { inFmt.getInteger(MediaFormat.KEY_FRAME_RATE) }.getOrElse { 30 }.coerceIn(1, 120)
+        val durUs = if (inFmt.containsKey(MediaFormat.KEY_DURATION)) inFmt.getLong(MediaFormat.KEY_DURATION) else 0L
+        val estTotal = (durUs / 1_000_000.0 * fps).toInt()
 
-        val vw = meta(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)!!.toInt()
-        val vh = meta(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)!!.toInt()
-        val rot = meta(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-        val (rw, rh) = if (rot == 90 || rot == 270) vh to vw else vw to vh
-        val sc = minOf(1f, 720f / maxOf(rw, rh))      // output long side; raise for more detail
-        val tw = (rw * sc).toInt() and -2             // H.264 needs even sizes
+        // upright output size (long side capped at 720; raise for more detail)
+        val (rw, rh) = if (rot == 90 || rot == 270) dh to dw else dw to dh
+        val sc = minOf(1f, 720f / maxOf(rw, rh))
+        val tw = (rw * sc).toInt() and -2
         val th = (rh * sc).toInt() and -2
 
+        inFmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+        val dec = MediaCodec.createDecoderByType(mime)
+        dec.configure(inFmt, null, null, 0)
+        dec.start()
+
+        // ---------- output: hardware H.264 encoder + muxer ----------
         val outFile = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
             "BGRemover/matte_${System.currentTimeMillis()}.mp4"
         )
         outFile.parentFile!!.mkdirs()
 
-        // --- encoder + muxer ---
         val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, tw, th).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, Math.round(fps).toInt())
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
         val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         enc.start()
         val muxer = MediaMuxer(outFile.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        val info = MediaCodec.BufferInfo()
+        val einfo = MediaCodec.BufferInfo()
         var track = -1
         var muxing = false
 
         fun drain(end: Boolean) {
             while (true) {
-                val idx = enc.dequeueOutputBuffer(info, if (end) 10_000 else 0)
+                val idx = enc.dequeueOutputBuffer(einfo, if (end) 10_000 else 0)
                 when {
                     idx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!end) return
                     idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -133,10 +148,10 @@ class MainActivity : Activity() {
                     }
                     idx >= 0 -> {
                         val buf = enc.getOutputBuffer(idx)!!
-                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
-                        if (info.size > 0 && muxing) muxer.writeSampleData(track, buf, info)
+                        if (einfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) einfo.size = 0
+                        if (einfo.size > 0 && muxing) muxer.writeSampleData(track, buf, einfo)
                         enc.releaseOutputBuffer(idx, false)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                        if (einfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
                     }
                 }
             }
@@ -150,39 +165,128 @@ class MainActivity : Activity() {
             }
         }
 
+        // ---------- segmentation ----------
         val seg = Segmentation.getClient(
-            SelfieSegmenterOptions.Builder().setDetectorMode(SelfieSegmenterOptions.STREAM_MODE).build()
+            SelfieSegmenterOptions.Builder()
+                .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
+                .enableRawSizeMask() // keep the mask at model size (256x256); we upsample ourselves
+                .build()
         )
+
         val ya = ByteArray(tw * th)
-        var lastPts = 0L
+        val chroma = ByteArray(tw) { 128.toByte() }
+        val xi0 = IntArray(tw); val xi1 = IntArray(tw); val xw = FloatArray(tw)
+        val yi0 = IntArray(th); val yi1 = IntArray(th); val yw = FloatArray(th)
+        var tmw = 0
+        var tmh = 0
+        var alpha = FloatArray(0)
 
-        for (i in 0 until total) {
-            val t = (i * 1_000_000.0 / fps).toLong()
-            var src = mmr.getScaledFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST, tw, th) ?: continue
-            if (src.width != tw || src.height != th) src = Bitmap.createScaledBitmap(src, tw, th, true)
-
-            val mask = Tasks.await(seg.process(InputImage.fromBitmap(src, 0)))
-            val fb = mask.buffer.asFloatBuffer()
-            for (k in ya.indices) {
-                val x = ((fb.get(k) - 0.35f) / 0.4f).coerceIn(0f, 1f)
-                val a = x * x * (3f - 2f * x)
-                ya[k] = (16f + a * 219f).toInt().toByte()   // limited range: black=16, white=235
+        fun axis(n: Int, m: Int, i0: IntArray, i1: IntArray, w: FloatArray) {
+            for (i in 0 until n) {
+                val s = ((i + 0.5f) * m / n - 0.5f).coerceIn(0f, (m - 1).toFloat())
+                val a = s.toInt()
+                i0[i] = a
+                i1[i] = minOf(a + 1, m - 1)
+                w[i] = s - a
             }
-            src.recycle()
+        }
+
+        fun frame(img: Image, pts: Long) {
+            val mask = Tasks.await(seg.process(InputImage.fromMediaImage(img, rot)))
+            val mw = mask.width
+            val mh = mask.height
+            if (mw != tmw || mh != tmh) {
+                tmw = mw; tmh = mh
+                alpha = FloatArray(mw * mh)
+                axis(tw, mw, xi0, xi1, xw)
+                axis(th, mh, yi0, yi1, yw)
+            }
+            val al = alpha
+            val bb = mask.buffer
+            bb.rewind()
+            bb.asFloatBuffer().get(al)
+            for (k in al.indices) {
+                val x = ((al[k] - 0.35f) / 0.4f).coerceIn(0f, 1f)
+                al[k] = x * x * (3f - 2f * x)
+            }
+
+            // bilinear upsample 256x256 -> tw x th, straight into the Y plane (limited range 16..235)
+            var o = 0
+            for (y in 0 until th) {
+                val r0 = yi0[y] * mw
+                val r1 = yi1[y] * mw
+                val wy = yw[y]
+                for (x in 0 until tw) {
+                    val a0 = xi0[x]
+                    val a1 = xi1[x]
+                    val wx = xw[x]
+                    val top = al[r0 + a0] * (1f - wx) + al[r0 + a1] * wx
+                    val bot = al[r1 + a0] * (1f - wx) + al[r1 + a1] * wx
+                    val v = top * (1f - wy) + bot * wy
+                    ya[o++] = (16f + v * 219f).toInt().toByte()
+                }
+            }
 
             val idx = nextInput()
-            val img = enc.getInputImage(idx)!!
-            val yp = img.planes[0]
-            for (r in 0 until th) { yp.buffer.position(r * yp.rowStride); yp.buffer.put(ya, r * tw, tw) }
-            for (p in 1..2) {
-                val pl = img.planes[p]
-                for (r in 0 until th / 2) for (c in 0 until tw / 2)
-                    pl.buffer.put(r * pl.rowStride + c * pl.pixelStride, 128.toByte())
+            val ei = enc.getInputImage(idx)!!
+            val yp = ei.planes[0]
+            val yb = yp.buffer
+            if (yp.rowStride == tw) {
+                yb.position(0)
+                yb.put(ya)
+            } else {
+                for (r in 0 until th) {
+                    yb.position(r * yp.rowStride)
+                    yb.put(ya, r * tw, tw)
+                }
             }
-            enc.queueInputBuffer(idx, 0, tw * th * 3 / 2, t, 0)
-            lastPts = t
+            for (p in 1..2) {
+                val pl = ei.planes[p]
+                val pb = pl.buffer
+                val rowBytes = (tw / 2 - 1) * pl.pixelStride + 1
+                for (r in 0 until th / 2) {
+                    pb.position(r * pl.rowStride)
+                    pb.put(chroma, 0, rowBytes)
+                }
+            }
+            enc.queueInputBuffer(idx, 0, tw * th * 3 / 2, pts, 0)
             drain(false)
-            ui("Frame ${i + 1} / $total")
+        }
+
+        // ---------- main loop ----------
+        val dinfo = MediaCodec.BufferInfo()
+        var inDone = false
+        var outDone = false
+        var n = 0
+        var lastPts = 0L
+        while (!outDone) {
+            if (!inDone) {
+                val ii = dec.dequeueInputBuffer(2000)
+                if (ii >= 0) {
+                    val sz = ex.readSampleData(dec.getInputBuffer(ii)!!, 0)
+                    if (sz < 0) {
+                        dec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inDone = true
+                    } else {
+                        dec.queueInputBuffer(ii, 0, sz, ex.sampleTime, 0)
+                        ex.advance()
+                    }
+                }
+            }
+            val oi = dec.dequeueOutputBuffer(dinfo, 2000)
+            if (oi >= 0) {
+                if (dinfo.size > 0) {
+                    val img = dec.getOutputImage(oi)
+                    if (img != null) {
+                        lastPts = dinfo.presentationTimeUs
+                        frame(img, lastPts)
+                        n++
+                        if (n % 5 == 0) ui("Frame $n / ~$estTotal  (${(System.currentTimeMillis() - t0) / 1000}s)")
+                    }
+                }
+                dec.releaseOutputBuffer(oi, false)
+                if (dinfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
+            }
         }
 
         val eos = nextInput()
@@ -191,7 +295,10 @@ class MainActivity : Activity() {
         enc.stop(); enc.release()
         if (muxing) muxer.stop()
         muxer.release()
-        seg.close(); mmr.release()
-        ui("Done:\n${outFile.path}\n${tw}x$th @ %.3f fps".format(fps))
+        dec.stop(); dec.release()
+        ex.release()
+        seg.close()
+        val secs = (System.currentTimeMillis() - t0) / 1000.0
+        ui("Done in %.1f s\n%d frames, %dx%d\n%s".format(secs, n, tw, th, outFile.path))
     }
 }
